@@ -1,12 +1,12 @@
 # Toggle the NInfer inference server
 #
-#   first press  -> start: ninfer-sever with the selected model configuration
-#                   log appended to ~/.cache/ninfer-nightly.log
+#   first press  -> start: ninfer-serve with the selected model configuration
+#                   log appended to ~/.cache/ninfer.log
 #   second press -> stop:  kill the server (and its fish wrapper) if alive
 #
 # Bound to SUPER + N in hyprland (hyprland.lua).
 # A notification is shown on both start and stop.
-function ninfer --description 'toggle ninfer-nightly --dflash2 200000; toast via mako'
+function ninfer --description 'toggle the ninfer server; pick a config via zenity; toast via notify-send'
     set -l running (pgrep -f ninfer-serve)
 
     if test (count $running) -gt 0
@@ -23,6 +23,6 @@ function ninfer --description 'toggle ninfer-nightly --dflash2 200000; toast via
 
     # Start detached: own session, no terminal, logs appended
     mkdir -p ~/.cache
-    setsid fish -c "$HOME/.local/bin/ninfer-serve --config $config" >>$HOME/.cache/ninfer-nightly.log 2>&1 &
+    setsid fish -c "$HOME/.local/bin/ninfer-serve --config $config" >>$HOME/.cache/ninfer.log 2>&1 &
     notify-send -t 3000 --app-name='ninfer' "starting ($(path change-extension '' $(basename $config)))"
 end
