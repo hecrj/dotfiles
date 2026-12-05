@@ -256,7 +256,7 @@ hl.bind(mainMod .. " + V",          hl.dsp.window.float({ action = "toggle" }))
 hl.bind(mainMod .. " + SHIFT + V",  hl.dsp.layout("togglesplit")) -- dwindle
 hl.bind(mainMod .. " + R",          hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + F",          hl.dsp.exec_cmd(browser))
-hl.bind(mainMod .. " + N",          hl.dsp.exec_cmd("fish -c 'ninfer-nightly-toggle'"))
+hl.bind(mainMod .. " + N",          hl.dsp.exec_cmd("fish -c 'ninfer'"))
 hl.bind("Print",                    hl.dsp.exec_cmd('grim -g "$(slurp -o)" - | swappy -f -'))
 
 -- Move focus with mainMod + HJKL

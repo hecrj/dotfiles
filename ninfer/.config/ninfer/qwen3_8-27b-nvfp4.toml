@@ -1,0 +1,34 @@
+# rtx5090-qwen3_8-27b-nvfp4: CLI/Serve deployment example.
+# Set model.path to your artifact entry file before use.
+# Requires an artifact containing Text, Vision, MTP and the optimized proposal head.
+
+[model]
+path = "../../.local/share/ninfer/qwen3_8_27b_nvfp4.ninfer"
+vision = false
+
+[engine]
+max_context = 200000
+max_concurrency = 1
+kv_dtype = "fp8"
+context_capacity = "auto"
+memory_headroom = "512MiB"
+prefill_chunk = 1024
+cuda_graph = true
+
+[speculative]
+backend = "dflash2"
+draft_tokens = 7
+proposal_head = "optimized"
+
+[generation]
+preserve_thinking = true
+max_tokens = 32768
+
+[vision]
+memory_budget = "1GiB"
+
+[server]
+host = "127.0.0.1"
+port = 9931
+model_id = "qwen3.8-27b"
+# api_key = "replace-with-your-key"
