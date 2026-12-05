@@ -262,6 +262,7 @@ hl.bind(mainMod .. " + R",          hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + F",          hl.dsp.exec_cmd(browser))
 hl.bind(mainMod .. " + N",          hl.dsp.exec_cmd("fish -c 'ninfer'"))
 hl.bind("Print",                    hl.dsp.exec_cmd('grim -g "$(slurp -o)" - | swappy -f -'))
+hl.bind("SHIFT + Print",            hl.dsp.exec_cmd('grim - | swappy -f -'))
 
 -- Move focus with mainMod + HJKL
 hl.bind(mainMod .. " + H",          hl.dsp.focus({ direction = "left" }))
