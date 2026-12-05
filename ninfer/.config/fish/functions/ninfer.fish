@@ -4,7 +4,7 @@
 #                   log appended to ~/.cache/ninfer-nightly.log
 #   second press -> stop:  kill the server (and its fish wrapper) if alive
 #
-# Bound to SUPER + N in hyprland (hyprland.conf / hyprland.lua).
+# Bound to SUPER + N in hyprland (hyprland.lua).
 # A notification is shown on both start and stop.
 function ninfer --description 'toggle ninfer-nightly --dflash2 200000; toast via mako'
     set -l running (pgrep -f ninfer-serve)
