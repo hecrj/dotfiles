@@ -11,3 +11,9 @@ auto-format = true
 [[language]]
 name = "python"
 auto-format = true
+
+[[language]]
+name = "lua"
+auto-format = true
+formatter = { command = "stylua", args = ["--search-parent-directories", "--stdin-filepath", "%{buffer_name}", "-"]}
+language-servers = []
