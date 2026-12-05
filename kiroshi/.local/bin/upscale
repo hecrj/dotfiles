@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Upscale an image in place using a local kiroshi server.
+
+The default invocation
+
+    upscale image.png
+
+connects to the kiroshi server at 127.0.0.1:9148, upscales the image with
+the 4x-UltraSharp model, and replaces image.png with a result that is 2x
+the original size (the 4x output is resampled down to 2x), keeping a copy
+of the original as image.bak.png. Pass --scale to change the output
+multiple and --filter to choose the downsampling filter.
+
+The script speaks kiroshi's native wire protocol (8-byte big-endian length
+prefixes, JSON control messages, raw RGBA payloads) and only requires the
+Python standard library plus Pillow.
+
+Exit status is 0 on success, 1 on any error. The input file is only
+replaced after the upscaled result has been fully written, and the backup
+is taken before that replacement, so a failure never destroys the original.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import time
+
+import PIL.Image
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 9148
+
+MODELS = {
+    "4x-ultrasharp": 4,
+    "2x-real_esrgan": 2,
+}
+
+FILTERS = {
+    "lanczos": PIL.Image.Resampling.LANCZOS,
+    "bicubic": PIL.Image.Resampling.BICUBIC,
+    "bilinear": PIL.Image.Resampling.BILINEAR,
+    "nearest": PIL.Image.Resampling.NEAREST,
+}
+
+DEFAULT_TILE_SIZE = 192
+DEFAULT_TILE_PADDING = 24
+DEFAULT_SCALE = 2  # final output size, as a multiple of the original
+
+MAX_PAYLOAD = 8 * (1 << 30)  # sanity cap: 8 GiB
+
+
+class KiroshiError(Exception):
+    pass
+
+
+def die(message):
+    print(f"upscale: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise KiroshiError(
+                "server closed the connection mid-message "
+                "(check the kiroshi server logs)"
+            )
+        buf += chunk
+    return bytes(buf)
+
+
+def send_message(sock, data):
+    sock.sendall(len(data).to_bytes(8, "big") + data)
+
+
+def recv_message(sock):
+    length = int.from_bytes(recv_exact(sock, 8), "big")
+    if length > MAX_PAYLOAD:
+        raise KiroshiError(f"implausible payload size from server: {length}")
+    return recv_exact(sock, length)
+
+
+def request_upscale(host, port, rgba, model, tile_size, tile_padding):
+    """Send one upscale request and return the result as an RGBA image."""
+    sock = socket.create_connection((host, port))
+    try:
+        message = {
+            "task": "upscale",
+            "upscaler": {
+                "model": model,
+                "tile_size": tile_size,
+                "tile_padding": tile_padding,
+            },
+            "size": {"width": rgba.width, "height": rgba.height},
+            "cache": False,
+        }
+        send_message(sock, json.dumps(message).encode())
+
+        # The server dedups input images by this client-provided id:
+        # read_image() keys its cache on it and, on a hit, skips the pixel
+        # transfer and reuses the cached image. The id must therefore
+        # identify the *content* — a plain byte length collides for any two
+        # images of the same dimensions and the server would hand back the
+        # wrong image. A BLAKE2b digest of the RGBA does not. Eight bytes
+        # matches the i64 id the Rust client sends.
+        payload = rgba.tobytes()
+        image_id = hashlib.blake2b(payload, digest_size=8).digest()
+        send_message(sock, image_id)
+
+        # The server acks: 0x00 = not cached, send the RGBA payload;
+        # 0x01 = already cached on the server, send nothing.
+        ack = recv_message(sock)
+        if ack == b"\x00":
+            send_message(sock, payload)
+        elif ack == b"\x01":
+            print("  (server has this image cached; skipping transfer)",
+                  file=sys.stderr)
+        else:
+            raise KiroshiError(f"unexpected ack from server: {ack!r}")
+
+        while True:
+            header = json.loads(recv_message(sock))
+            if header.get("is_final"):
+                raw = recv_message(sock)
+                break
+            recv_message(sock)  # drop the preview frame
+            print(f"\r  progress {100 * header.get('progress', 0):.0f}%",
+                  end="", file=sys.stderr, flush=True)
+
+        if raw and sys.stderr.isatty():
+            print(file=sys.stderr)  # terminate the progress line
+
+        return PIL.Image.frombytes(
+            "RGBA", (header["width"], header["height"]), raw
+        )
+    finally:
+        sock.close()
+
+
+def backup_for(path):
+    root, ext = os.path.splitext(path)
+    return f"{root}.bak{ext}"
+
+
+def has_alpha(source):
+    return (
+        source.mode in ("RGBA", "LA", "PA")
+        or (source.mode == "P" and "transparency" in source.info)
+    )
+
+
+def save(image, dest, source, in_place):
+    """Save `image`, keeping the original's color space and format."""
+    mode = image
+    # The protocol always returns RGBA; drop the (meaningless, server-added)
+    # alpha for sources that had none, unless the format can carry alpha.
+    if not (has_alpha(source) and source.format != "JPEG"):
+        mode = image.convert("RGB")
+
+    fmt = source.format if in_place else None
+    try:
+        mode.save(dest, format=fmt)
+    except OSError as e:
+        if fmt is None and "unknown" in str(e).lower():
+            # --out with an extension PIL cannot guess; keep the input format.
+            mode.save(dest, format=source.format)
+        else:
+            raise
+
+
+def write_atomic(image, dest, source, in_place):
+    directory = os.path.dirname(os.path.abspath(dest))
+    fd, tmp = tempfile.mkstemp(
+        dir=directory, prefix=".upscale-", suffix=os.path.splitext(dest)[1]
+    )
+    os.close(fd)
+    try:
+        save(image, tmp, source, in_place)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Upscale an image in place using a kiroshi server.",
+        epilog="example: upscale image.png   # writes image.bak.png, "
+               "replaces image.png with a 2x result (4x model "
+               "resampled down to 2x)",
+    )
+    parser.add_argument("image", help="path to the image to upscale")
+    parser.add_argument(
+        "--out",
+        metavar="PATH",
+        help="write to PATH instead of replacing the input in place "
+             "(no backup is made when --out is used)",
+    )
+    parser.add_argument(
+        "--model",
+        choices=sorted(MODELS),
+        default="4x-ultrasharp",
+        help="upscaler model (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--scale",
+        type=int,
+        default=DEFAULT_SCALE,
+        metavar="N",
+        help="final size as a multiple of the original (default: "
+             "%(default)s); the model output is resampled to this, so the "
+             "4x model yields a sharper 2x image by default",
+    )
+    parser.add_argument(
+        "--filter",
+        choices=sorted(FILTERS),
+        default="lanczos",
+        help="resampling filter used to downsample the model output to the "
+             "target size (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--tile-size",
+        type=int,
+        default=DEFAULT_TILE_SIZE,
+        metavar="N",
+        help="upscaler tile size in pixels (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--tile-padding",
+        type=int,
+        default=DEFAULT_TILE_PADDING,
+        metavar="N",
+        help="upscaler tile padding in pixels (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help="kiroshi server host (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help="kiroshi server port (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing .bak file when backing up",
+    )
+    parser.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="replace the input in place without keeping a .bak copy",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    if args.scale < 1:
+        die("--scale must be >= 1")
+
+    path = args.image
+    if not os.path.isfile(path):
+        die(f"no such file: {path}")
+
+    try:
+        source = PIL.Image.open(path)
+        source.load()
+    except Exception as e:
+        die(f"cannot open {path} as an image: {e}")
+
+    rgba = source.convert("RGBA")
+    target_w = rgba.width * args.scale
+    target_h = rgba.height * args.scale
+    in_place = args.out is None or os.path.abspath(args.out) == os.path.abspath(path)
+    dest = path if in_place else args.out
+
+    backup = None
+    if in_place and not args.no_backup:
+        backup = backup_for(path)
+        if os.path.exists(backup) and not args.force:
+            die(
+                f"{backup} already exists, so the original is likely backed up "
+                f"there; refusing to overwrite it.\n"
+                f"  pass --force to overwrite the backup, "
+                f"--no-backup to skip it, or delete the backup file first"
+            )
+
+    print(
+        f"Upscaling {path} ({rgba.width}x{rgba.height}) with {args.model} "
+        f"to {target_w}x{target_h} ({args.scale}x) "
+        f"via {args.host}:{args.port} ...",
+        file=sys.stderr,
+    )
+    start = time.time()
+    try:
+        result = request_upscale(
+            args.host, args.port, rgba, args.model,
+            args.tile_size, args.tile_padding,
+        )
+    except (OSError, KiroshiError) as e:
+        die(str(e))
+
+    # The model produces its native multiple (e.g. 4x); resample to the
+    # requested output size so the result is exactly `scale`x the original.
+    if (result.width, result.height) != (target_w, target_h):
+        result = result.resize((target_w, target_h), FILTERS[args.filter])
+
+    if backup:
+        try:
+            shutil.copy2(path, backup)  # back up *before* replacing the file
+        except OSError as e:
+            die(f"could not write backup {backup}: {e}")
+
+    try:
+        write_atomic(result, dest, source, in_place)
+    except OSError as e:
+        die(f"could not write {dest}: {e}")
+
+    note = f", original kept at {backup}" if backup else ""
+    print(
+        f"Done in {time.time() - start:.1f}s: wrote {result.width}x{result.height} "
+        f"to {dest}{note}",
+        file=sys.stderr,
+    )
+
+
+if __name__ == "__main__":
+    main()
